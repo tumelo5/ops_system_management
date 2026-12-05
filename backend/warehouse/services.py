@@ -57,6 +57,9 @@ class ClientService:
         Create a batch for the client and product. A client can have several batches for the
         same model and version (repeat orders); each needs its own unique batch code.
         """
+        if BatchCodeService._overlaps_other_batch(batch_code):
+            raise ValueError(f"Batch code '{batch_code}' overlaps an existing batch code.")
+
         try:
             # savepoint, so a duplicate does not poison the surrounding transaction
             with transaction.atomic():
@@ -324,6 +327,19 @@ class BatchCodeService:
         )
 
     @staticmethod
+    def _overlaps_other_batch(code, exclude_id=None):
+        """
+        True if another batch code starts with `code`, or `code` starts with another batch code.
+        An identical code is not an overlap here: the unique constraint reports it as "already exists".
+        """
+        others = Batch.objects.exclude(pk=exclude_id).exclude(batch_code=code)
+        return (
+            others.filter(batch_code__startswith=code).exists()
+            or others.annotate(c=Value(code, output_field=CharField()))
+                     .filter(c__startswith=F('batch_code')).exists()
+        )
+
+    @staticmethod
     def find_batch(batch_code):
         """Look a batch up by its code, for the correction screen. Raises Batch.DoesNotExist."""
         batch = Batch.objects.select_related('client', 'model_version').get(batch_code=batch_code)
@@ -347,10 +363,10 @@ class BatchCodeService:
                 if new_code == old_code:
                     raise CorrectionConflict("The new batch code is the same as the current one.")
 
-                if BatchCodeService._is_in_use(batch):
-                    raise CorrectionConflict(
-                        "Devices have already been scanned or registered under this batch code, so it can't be corrected."
-                    )
+                if Device.objects.filter(batch=batch).exclude(serial_number__startswith=new_code).exists():
+                    raise CorrectionConflict("The new code doesn't match the serial numbers already scanned under this batch.")
+                if BatchCodeService._overlaps_other_batch(new_code, exclude_id=batch.pk):
+                    raise CorrectionConflict("The new batch code overlaps an existing batch code.")
 
                 batch.batch_code = new_code
                 batch.correction_count += 1

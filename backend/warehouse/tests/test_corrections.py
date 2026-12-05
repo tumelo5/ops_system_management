@@ -2,13 +2,17 @@
 Correct Info tab: client, model, version and batch-code typo corrections.
 
 Corrections are applied in place (no history table). Client / model / version have no
-"in use" lock; a batch code can only be corrected while no device exists under it.
+"in use" lock. A batch code can be corrected when the new code still starts every serial
+number already scanned under the batch and does not overlap another batch code (neither
+code may start with the other). Creation applies the same overlap rule.
 BatchCorrection (legacy, to be deleted) is deliberately not tested.
 """
+from django.test import TestCase
 from django.urls import reverse
 from rest_framework import status
 
-from ..models import Batch, Client, DeviceModelVersion
+from ..models import Batch, Client, Device, DeviceModelVersion
+from ..services import BatchCodeService, ClientService
 from .base import WarehouseAPITestCase
 from .factories import OTHER_DEPARTMENT, make_batch, make_client, make_device, make_model_version, make_user
 
@@ -171,6 +175,8 @@ class BatchCodeCorrectionApiTests(WarehouseAPITestCase):
         self.assertTrue(response.data["correctable"])
 
     def test_lookup_reports_not_correctable_once_a_device_exists(self):
+        # NOTE: find_batch still uses the old "any device exists" rule for this flag, while
+        # correct_batch_code now allows a safe correction. Update this test with find_batch.
         make_device(batch=self.batch)
 
         self.assertFalse(self.lookup("b0oo1").data["correctable"])
@@ -198,23 +204,79 @@ class BatchCodeCorrectionApiTests(WarehouseAPITestCase):
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(response.data["error"], "The new batch code is the same as the current one.")
 
-    def test_code_is_locked_once_a_device_was_scanned_under_it(self):
-        make_device(batch=self.batch)
+    # --- devices already scanned under the batch ---
+
+    def test_code_is_refused_when_it_would_not_match_a_scanned_device(self):
+        # The SN starts with the old code; "b0001" is not the start of "b0oo100001".
+        Device.objects.create(serial_number="b0oo100001", batch=self.batch)
 
         response = self.patch(self.batch.id, "b0001")
 
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
-        self.assertIn("can't be corrected", response.data["error"])
+        self.assertEqual(
+            response.data["error"],
+            "The new code doesn't match the serial numbers already scanned under this batch.",
+        )
         self.batch.refresh_from_db()
         self.assertEqual((self.batch.batch_code, self.batch.correction_count), ("b0oo1", 0))
+
+    def test_one_non_matching_device_is_enough_to_refuse(self):
+        Device.objects.create(serial_number="b000100001", batch=self.batch)  # matches b0001
+        Device.objects.create(serial_number="b0oo100002", batch=self.batch)  # does not
+
+        response = self.patch(self.batch.id, "b0001")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.batch_code, "b0oo1")
+
+    def test_truncated_code_can_be_corrected_after_devices_were_scanned(self):
+        # Real code is demo001 but demo00 was entered: scans matched anyway, so devices exist.
+        # The new code still starts every serial number, so the correction is allowed.
+        # The batch's own old code is excluded from the overlap check, so it does not block the fix.
+        batch = make_batch(batch_code="demo00")
+        for serial_number in ("demo00101", "demo00102"):
+            Device.objects.create(serial_number=serial_number, batch=batch)
+
+        response = self.patch(batch.id, "DEMO001")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        batch.refresh_from_db()
+        self.assertEqual((batch.batch_code, batch.correction_count), ("demo001", 1))
+        self.assertEqual(Device.objects.filter(batch=batch).count(), 2)  # devices untouched
+
+    # --- overlap with other batch codes ---
 
     def test_code_that_belongs_to_another_batch_is_refused(self):
         make_batch(batch_code="b0001")
 
         response = self.patch(self.batch.id, "B0001")
 
+        # An identical code is not an overlap: the unique constraint answers, as before.
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(response.data["error"], "Batch code 'b0001' already exists.")
+
+    def test_code_that_starts_another_batch_code_is_refused(self):
+        make_batch(batch_code="b0001x")  # the other code starts with the new one
+
+        response = self.patch(self.batch.id, "b0001")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["error"], "The new batch code overlaps an existing batch code.")
+        self.batch.refresh_from_db()
+        self.assertEqual((self.batch.batch_code, self.batch.correction_count), ("b0oo1", 0))
+
+    def test_code_that_another_batch_code_starts_is_refused(self):
+        make_batch(batch_code="b00")  # the new code starts with the other one
+
+        response = self.patch(self.batch.id, "b0001")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["error"], "The new batch code overlaps an existing batch code.")
+        self.batch.refresh_from_db()
+        self.assertEqual((self.batch.batch_code, self.batch.correction_count), ("b0oo1", 0))
+
+    # --- the rest ---
 
     def test_unknown_batch_returns_404(self):
         response = self.patch(999999, "x")
@@ -231,3 +293,57 @@ class BatchCodeCorrectionApiTests(WarehouseAPITestCase):
     def test_other_departments_are_forbidden(self):
         self.authenticate_as(make_user(department=OTHER_DEPARTMENT))
         self.assertEqual(self.patch(self.batch.id, "b0001").status_code, status.HTTP_403_FORBIDDEN)
+
+
+class BatchCodeOverlapServiceTests(TestCase):
+    """The overlap rule on its own, and as applied when a batch is created."""
+
+    def setUp(self):
+        self.existing = make_batch(batch_code="abc")
+
+    # --- _overlaps_other_batch ---
+
+    def test_code_that_starts_an_existing_code_overlaps(self):
+        self.assertTrue(BatchCodeService._overlaps_other_batch("abcd"))
+
+    def test_code_that_an_existing_code_starts_overlaps(self):
+        self.assertTrue(BatchCodeService._overlaps_other_batch("ab"))
+
+    def test_identical_code_is_left_to_the_unique_constraint(self):
+        self.assertFalse(BatchCodeService._overlaps_other_batch("abc"))
+
+    def test_unrelated_code_does_not_overlap(self):
+        self.assertFalse(BatchCodeService._overlaps_other_batch("xyz"))
+        self.assertFalse(BatchCodeService._overlaps_other_batch("abx"))  # shares letters, neither starts the other
+
+    def test_the_excluded_batch_is_ignored(self):
+        self.assertFalse(BatchCodeService._overlaps_other_batch("abcd", exclude_id=self.existing.pk))
+
+    # --- _create_batch ---
+
+    def test_create_batch_refuses_an_overlapping_code(self):
+        client = make_client("buyer")
+        version = make_model_version(model="pos1", version="v1")
+
+        for code in ("abcd", "ab"):
+            with self.subTest(code=code):
+                with self.assertRaisesMessage(ValueError, "overlaps an existing batch code"):
+                    ClientService._create_batch(client, code, version)
+        self.assertEqual(Batch.objects.count(), 1)  # only the setUp batch
+
+    def test_create_batch_reports_an_identical_code_as_already_existing(self):
+        client = make_client("buyer")
+        version = make_model_version(model="pos1", version="v1")
+
+        with self.assertRaisesMessage(ValueError, "Batch code 'abc' already exists."):
+            ClientService._create_batch(client, "abc", version)
+        self.assertEqual(Batch.objects.count(), 1)
+
+    def test_create_batch_accepts_a_code_that_overlaps_nothing(self):
+        client = make_client("buyer")
+        version = make_model_version(model="pos1", version="v1")
+
+        batch = ClientService._create_batch(client, "xyz", version)
+
+        self.assertEqual(batch.batch_code, "xyz")
+        self.assertEqual(Batch.objects.count(), 2)
