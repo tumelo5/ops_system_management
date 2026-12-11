@@ -3,7 +3,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from drf_spectacular.utils import (
-    extend_schema, OpenApiParameter, OpenApiExample,
+    extend_schema, extend_schema_view, OpenApiParameter, OpenApiExample,
 )
 from .api_docs import (
     CLIENTS, CORRECTIONS, DEVICES, RENTALS, COMPANY,
@@ -19,6 +19,7 @@ from .services import (
     DeviceRentalService, RentalConflict,
     DeviceNotFound, CompanyService, CompanyAlreadySet,
     BatchCodeService, CorrectionConflict,
+    RemovalService, RemovalConflict,
     )
 from .serializers import (
     ClientSerializer, ClientDropDownSerializer,
@@ -31,8 +32,10 @@ from .serializers import (
     DeviceRentalSerializer, SetCompanySerializer,
     ActiveRentalSerializer, EndedRentalSerializer,
     EndRentalsSerializer, RentableDeviceSerializer,
+    RemovalSerializer, RemovalPreviewResponseSerializer,
+    RemovalResultResponseSerializer, DeviceLookupResponseSerializer,
     )
-from .models import Client, DeviceModelVersion, Batch
+from .models import Client, DeviceModelVersion, Batch, Device, RemovalLog
 from backend.common.permissions import IsWarehouseAgent
 
 logger = logging.getLogger("warehouse.api")
@@ -603,14 +606,15 @@ class BatchCodeCorrectionView(APIView):
     @extend_schema(
         tags=[CORRECTIONS],
         summary="Correct a batch code",
-        description="Only allowed while no device has been scanned or registered under the batch: a serial "
-                    "number carries its batch code, so a code that real serial numbers use was not a typo.",
+        description="Allowed when the new code still starts every serial number already scanned under the batch "
+                    "and does not overlap another batch code (neither code may start with the other).",
         request=BatchCodeCorrectionSerializer,
         responses={
             200: MessageSerializer,
             400: err("Validation error."),
             404: err("Batch not found."),
-            409: err("Same code, code already exists, or devices already exist under the batch."),
+            409: err("Same code, code already exists, the new code overlaps another batch code, "
+                     "or it would not start every serial number already under the batch."),
             **AUTH_ERRORS,
         },
     )
@@ -630,6 +634,179 @@ class BatchCodeCorrectionView(APIView):
         except CorrectionConflict as e:
             return Response({"error": str(e)}, status=status.HTTP_409_CONFLICT)
         return Response({"message": "Batch code corrected."}, status=status.HTTP_200_OK)
+
+
+# Device lookup for the removal screen: the removal endpoints work by id, a device is found by serial number.
+class DeviceLookupView(APIView):
+    permission_classes = [IsWarehouseAgent]
+
+    @extend_schema(
+        tags=[CORRECTIONS],
+        summary="Look up a device by its serial number",
+        description="Used by the removal screen to find the device id and show its batch, client and product.",
+        parameters=[OpenApiParameter(
+            "serial_number", str, OpenApiParameter.QUERY, required=True,
+            description="Serial number. It is trimmed and lowercased.",
+        )],
+        responses={
+            200: DeviceLookupResponseSerializer,
+            400: err("serial_number is missing."),
+            404: err("No device has that serial number."),
+            500: err("Unexpected server error."),
+            **AUTH_ERRORS,
+        },
+    )
+    def get(self, request):
+        serial_number = (request.query_params.get("serial_number") or "").strip().lower()
+        if not serial_number:
+            return Response({"error": "serial_number is required."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            data = DeviceService.find_device(serial_number)
+        except Device.DoesNotExist:
+            return Response(
+                {"error": f"No device found with serial number '{serial_number}'."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except Exception as e:
+            logger.error(f"DeviceLookupView GET | failed | error={str(e)}", exc_info=True)
+            return Response({"error": "Failed to look up the device."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response(data, status=status.HTTP_200_OK)
+
+
+# Removal (Correct Info): remove a record created by mistake, and everything below it ---
+# Restricted to warehouse agents for now. Point this at the supervisor-level permission once roles exist.
+RemovalPermission = IsWarehouseAgent
+
+_REMOVAL_DESCRIPTIONS = {
+    "client": "Removes the client together with its batches and their devices, in one action. "
+              "Refused as a whole if anything in that tree has history: a rental, a scrapped or "
+              "decommissioned device, or the servicing company.",
+    "batch": "Removes the batch together with its devices, in one action. Refused as a whole if any "
+             "device is scrapped, decommissioned or has rental history.",
+    "device": "Removes one device. Refused if it is scrapped or decommissioned, or has rental history.",
+    "model version": "Removes a model and version that no batch uses. Refused while any batch uses it.",
+}
+
+
+def _removal_message(noun, records):
+    """e.g. 'Client removed, with 2 batches and 6 devices.'"""
+    parts = []
+    if noun == "client" and records["batches"]:
+        parts.append(f"{records['batches']} batch" + ("" if records["batches"] == 1 else "es"))
+    if noun in ("client", "batch") and records["devices"]:
+        parts.append(f"{records['devices']} device" + ("" if records["devices"] == 1 else "s"))
+    text = f"{noun.capitalize()} removed"
+    return f"{text}, with {' and '.join(parts)}." if parts else f"{text}."
+
+
+def _removal_schema(noun):
+    return extend_schema_view(
+        get=extend_schema(
+            tags=[CORRECTIONS],
+            summary=f"Preview removing a {noun}",
+            description=_REMOVAL_DESCRIPTIONS[noun] + " This call only previews: nothing is removed. "
+                        "`can_remove` is false when something blocks it, and `blockers` says what.",
+            responses={
+                200: RemovalPreviewResponseSerializer,
+                404: err(f"{noun.capitalize()} not found."),
+                500: err("Unexpected server error."),
+                **AUTH_ERRORS,
+            },
+        ),
+        post=extend_schema(
+            tags=[CORRECTIONS],
+            summary=f"Remove a {noun}",
+            description=_REMOVAL_DESCRIPTIONS[noun] + " A reason is required and is kept in the removal log.",
+            request=RemovalSerializer,
+            responses={
+                200: RemovalResultResponseSerializer,
+                400: err("Validation error: a reason is required."),
+                404: err(f"{noun.capitalize()} not found."),
+                409: err("The removal was refused: something still references the record, or a rule forbids it."),
+                500: err("Unexpected server error."),
+                **AUTH_ERRORS,
+            },
+        ),
+    )
+
+
+class _RemovalView(APIView):
+    """GET previews a removal, POST performs it. Subclasses set the record type, model and id name."""
+
+    permission_classes = [RemovalPermission]
+    record_type = None
+    model = None
+    id_kwarg = None
+
+    @property
+    def noun(self):
+        return RemovalLog.RecordType(self.record_type).label.lower()
+
+    def get(self, request, **kwargs):
+        record_id = kwargs[self.id_kwarg]
+        logger.info(f"{self.__class__.__name__} GET | user={request.user} | id={record_id}")
+        try:
+            summary = RemovalService.preview(self.record_type, record_id)
+        except self.model.DoesNotExist:
+            return Response({"error": f"{self.noun.capitalize()} not found."}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as e:
+            logger.error(f"{self.__class__.__name__} GET | failed | error={str(e)}", exc_info=True)
+            return Response({"error": "Failed to check the removal."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response(summary, status=status.HTTP_200_OK)
+
+    def post(self, request, **kwargs):
+        record_id = kwargs[self.id_kwarg]
+        logger.info(f"{self.__class__.__name__} POST | user={request.user} | id={record_id}")
+
+        serializer = RemovalSerializer(data=request.data)
+        error_response = _first_validation_error(serializer)
+        if error_response:
+            return error_response
+
+        try:
+            summary = RemovalService.remove(
+                self.record_type, record_id, serializer.validated_data["reason"], request.user,
+            )
+        except self.model.DoesNotExist:
+            return Response({"error": f"{self.noun.capitalize()} not found."}, status=status.HTTP_404_NOT_FOUND)
+        except RemovalConflict as e:
+            return Response({"error": str(e)}, status=status.HTTP_409_CONFLICT)
+        except Exception as e:
+            logger.error(f"{self.__class__.__name__} POST | failed | error={str(e)}", exc_info=True)
+            return Response({"error": f"Failed to remove the {self.noun}."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        return Response(
+            {"message": _removal_message(self.noun, summary["records"]), "records": summary["records"]},
+            status=status.HTTP_200_OK,
+        )
+
+
+@_removal_schema("client")
+class ClientRemovalView(_RemovalView):
+    record_type = RemovalLog.RecordType.CLIENT
+    model = Client
+    id_kwarg = "client_id"
+
+
+@_removal_schema("batch")
+class BatchRemovalView(_RemovalView):
+    record_type = RemovalLog.RecordType.BATCH
+    model = Batch
+    id_kwarg = "batch_id"
+
+
+@_removal_schema("device")
+class DeviceRemovalView(_RemovalView):
+    record_type = RemovalLog.RecordType.DEVICE
+    model = Device
+    id_kwarg = "device_id"
+
+
+@_removal_schema("model version")
+class ModelVersionRemovalView(_RemovalView):
+    record_type = RemovalLog.RecordType.MODEL_VERSION
+    model = DeviceModelVersion
+    id_kwarg = "version_id"
 
 
 # Device rental ---

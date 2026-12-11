@@ -1,15 +1,16 @@
 import logging
+from collections import Counter
 from datetime import timedelta  # REVIEW: unused
 
 from django.conf import settings  # REVIEW: unused
 from django.db import IntegrityError, transaction
 from django.utils import timezone
-from django.db.models import CharField, F, Value
+from django.db.models import CharField, F, ProtectedError, Value
 
 from .models import (
     Client, Batch,
     DeviceModelVersion, Device,
-    DeviceRental, CompanyProfile,
+    DeviceRental, CompanyProfile, RemovalLog,
 )
 
 logger = logging.getLogger("warehouse.services")
@@ -30,6 +31,11 @@ class CompanyAlreadySet(Exception):
 
 class CorrectionConflict(Exception):
     """A correction was refused because of a rule (the view turns this into HTTP 409)."""
+
+
+class RemovalConflict(Exception):
+    """A removal was refused because something still references the record, or a rule forbids it
+    (the view turns this into HTTP 409)."""
 
 
 # Clients, models, versions and batches
@@ -312,6 +318,24 @@ class DeviceService:
         logger.info(f"scan_device | success | serial_number={serial_number} batch_code={batch.batch_code}")
 
 
+    @staticmethod
+    def find_device(serial_number):
+        """Look a device up by serial number, for the removal screen. Raises Device.DoesNotExist."""
+        device = (
+            Device.objects.select_related('batch__client', 'batch__model_version')
+            .get(serial_number=serial_number)
+        )
+        return {
+            "id": device.id,
+            "serial_number": device.serial_number,
+            "batch_code": device.batch.batch_code,
+            "client_name": device.batch.client.client_name,
+            "model": device.batch.model_version.model,
+            "version": device.batch.model_version.version,
+            "device_status": device.device_status,
+        }
+
+
 # Batch code lookup and correction
 class BatchCodeService:
     """Looking up and correcting a batch's code."""
@@ -378,6 +402,222 @@ class BatchCodeService:
         except IntegrityError:
             logger.warning(f"correct_batch_code | duplicate | batch_id={batch_id} | new_code={new_code}")
             raise CorrectionConflict(f"Batch code '{new_code}' already exists.")
+
+
+# Removal: only for records created by mistake
+class RemovalService:
+    """
+    Remove a record that was created by mistake, and everything below it, in one action.
+
+    Removing a client removes its batches and their devices; removing a batch removes its devices.
+    The removal is refused as a whole when anything in that tree has history: a rental, a device
+    that is not ACTIVE, the servicing company. The PROTECT foreign keys are the last guard, so a
+    department that later references a device also blocks the removal without any change here.
+    Every removed record gets its own RemovalLog line, written in the same transaction.
+
+    preview() runs the same removal and rolls it back, so it says exactly what would happen.
+    Raises the model's DoesNotExist for an unknown id (the view turns this into HTTP 404).
+    """
+
+    _NAMES = {
+        Batch: ("batch", "batches"),
+        Device: ("device", "devices"),
+        DeviceRental: ("rental", "rentals"),
+        CompanyProfile: ("company setting", "company settings"),
+    }
+
+    # -------------------------------------------------------------------------
+    # Internal helpers
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _count(number, singular, plural=None):
+        return f"{number} {singular if number == 1 else (plural or singular + 's')}"
+
+    @staticmethod
+    def _describe_blockers(error):
+        """What a ProtectedError says still references the record, e.g. '3 devices, 1 rental'."""
+        counts = Counter(type(obj) for obj in error.protected_objects)
+        parts = []
+        for model_class, number in counts.items():
+            fallback = (model_class._meta.verbose_name, model_class._meta.verbose_name_plural)
+            singular, plural = RemovalService._NAMES.get(model_class, fallback)
+            parts.append(f"{number} {singular if number == 1 else plural}")
+        return ", ".join(sorted(parts))
+
+    @staticmethod
+    def _plan(record_type, record_id):
+        """Lock everything the removal would touch, and list what blocks it."""
+        Type = RemovalLog.RecordType
+        count = RemovalService._count
+        plan = {"client": None, "version": None, "batches": [], "devices": [], "blockers": []}
+
+        if record_type == Type.CLIENT:
+            client = Client.objects.select_for_update().get(id=record_id)
+            plan["client"] = client
+            if CompanyProfile.objects.filter(client=client).exists():
+                plan["blockers"].append("it is the servicing company")
+            rentals = DeviceRental.objects.filter(rental_client=client).count()
+            if rentals:
+                plan["blockers"].append(f"{count(rentals, 'rental')} made out to it")
+            plan["batches"] = list(
+                Batch.objects.select_for_update(of=("self",))
+                .select_related("client", "model_version")
+                .filter(client=client).order_by("pk")
+            )
+
+        elif record_type == Type.BATCH:
+            plan["batches"] = [
+                Batch.objects.select_for_update(of=("self",))
+                .select_related("client", "model_version")
+                .get(id=record_id)
+            ]
+
+        elif record_type == Type.DEVICE:
+            device = (
+                Device.objects.select_for_update(of=("self",))
+                .select_related("batch").get(id=record_id)
+            )
+            plan["devices"] = [device]
+            if device.device_status != "ACTIVE":
+                plan["blockers"].append(f"it is {device.device_status.lower()} and kept as history")
+            if DeviceRental.objects.filter(device=device).exists():
+                plan["blockers"].append("it has rental history")
+
+        elif record_type == Type.MODEL_VERSION:
+            version = DeviceModelVersion.objects.select_for_update().get(id=record_id)
+            plan["version"] = version
+            batches = Batch.objects.filter(model_version=version).count()
+            if batches:
+                plan["blockers"].append(f"it is used by {count(batches, 'batch', 'batches')}")
+
+        # A client or batch takes its devices with it, if every one of them can go.
+        if record_type in (Type.CLIENT, Type.BATCH):
+            devices = list(
+                Device.objects.select_for_update(of=("self",))
+                .select_related("batch")
+                .filter(batch__in=plan["batches"]).order_by("pk")
+            )
+            plan["devices"] = devices
+            kept = sum(1 for device in devices if device.device_status != "ACTIVE")
+            if kept:
+                plan["blockers"].append(f"{count(kept, 'device')} scrapped or decommissioned")
+            rented = DeviceRental.objects.filter(device__in=devices).values("device").distinct().count()
+            if rented:
+                plan["blockers"].append(f"{count(rented, 'device')} with rental history")
+
+        return plan
+
+    @staticmethod
+    def _summary(plan):
+        return {
+            "records": {
+                "clients": 1 if plan["client"] is not None else 0,
+                "batches": len(plan["batches"]),
+                "devices": len(plan["devices"]),
+                "model_versions": 1 if plan["version"] is not None else 0,
+            },
+            "blockers": list(plan["blockers"]),
+            "can_remove": not plan["blockers"],
+        }
+
+    @staticmethod
+    def _log_rows(plan):
+        """One unsaved RemovalLog row per record, built before the rows are deleted."""
+        Type = RemovalLog.RecordType
+        rows = []
+        for device in plan["devices"]:
+            rows.append(RemovalLog(
+                record_type=Type.DEVICE, record_id=device.pk,
+                record_label=device.serial_number[:255], details=f"batch={device.batch.batch_code}"[:500],
+            ))
+        for batch in plan["batches"]:
+            product = batch.model_version
+            rows.append(RemovalLog(
+                record_type=Type.BATCH, record_id=batch.pk, record_label=batch.batch_code[:255],
+                details=f"client={batch.client.client_name}; product={product.model} {product.version}"[:500],
+            ))
+        if plan["client"] is not None:
+            rows.append(RemovalLog(
+                record_type=Type.CLIENT, record_id=plan["client"].pk,
+                record_label=plan["client"].client_name[:255],
+            ))
+        if plan["version"] is not None:
+            rows.append(RemovalLog(
+                record_type=Type.MODEL_VERSION, record_id=plan["version"].pk,
+                record_label=f"{plan['version'].model} {plan['version'].version}"[:255],
+            ))
+        return rows
+
+    @staticmethod
+    def _run(record_type, record_id, reason, user, dry_run):
+        noun = RemovalLog.RecordType(record_type).label.lower()
+        summary = None
+        try:
+            with transaction.atomic():
+                plan = RemovalService._plan(record_type, record_id)
+                summary = RemovalService._summary(plan)
+
+                if plan["blockers"]:
+                    if dry_run:
+                        return summary
+                    logger.warning(f"remove | {record_type} | refused | id={record_id} | {plan['blockers']}")
+                    raise RemovalConflict(f"This {noun} can't be removed: {'; '.join(plan['blockers'])}.")
+
+                rows = RemovalService._log_rows(plan)
+
+                # From the end of the chain backwards: devices, batches, then the client or product.
+                Device.objects.filter(pk__in=[device.pk for device in plan["devices"]]).delete()
+                Batch.objects.filter(pk__in=[batch.pk for batch in plan["batches"]]).delete()
+                if plan["client"] is not None:
+                    plan["client"].delete()
+                if plan["version"] is not None:
+                    plan["version"].delete()
+
+                if dry_run:
+                    transaction.set_rollback(True)
+                else:
+                    for row in rows:
+                        row.reason = reason
+                        row.removed_by = user
+                    RemovalLog.objects.bulk_create(rows)
+
+        except ProtectedError as error:
+            blockers = RemovalService._describe_blockers(error)
+            logger.warning(f"remove | {record_type} | protected | id={record_id} | blockers={blockers}")
+            if dry_run:
+                summary["blockers"] = [f"it is still used by {blockers}"]
+                summary["can_remove"] = False
+                return summary
+            raise RemovalConflict(f"This {noun} can't be removed: it is still used by {blockers}.")
+        except IntegrityError:
+            # something started referencing the record while it was being removed
+            logger.warning(f"remove | {record_type} | integrity error | id={record_id}")
+            raise RemovalConflict(f"This {noun} changed while it was being removed. Try again.")
+
+        if not dry_run:
+            logger.info(f"remove | {record_type} | id={record_id} | {summary['records']} | by={user}")
+        return summary
+
+    # -------------------------------------------------------------------------
+    # Public
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def preview(record_type, record_id):
+        """
+        What removing this record would do, without doing it. Returns
+        {"records": {clients, batches, devices, model_versions}, "blockers": [...], "can_remove": bool}.
+        """
+        return RemovalService._run(record_type, record_id, reason=None, user=None, dry_run=True)
+
+    @staticmethod
+    def remove(record_type, record_id, reason, user):
+        """
+        Remove the record and everything below it, or refuse as a whole with RemovalConflict.
+        Returns the same summary as preview(), for the record counts.
+        """
+        return RemovalService._run(record_type, record_id, reason=reason, user=user, dry_run=False)
 
 
 # Company (the servicing company, set once)

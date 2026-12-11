@@ -455,6 +455,49 @@ class EndedRentalSerializer(serializers.ModelSerializer):
         model = DeviceRental
         fields = ["rental_id", "serial_number", "client", "returned_at"]
 
+# Removal (Correct Info): remove a record created by mistake, and everything below it.
+class RemovalSerializer(serializers.Serializer):
+    """Body of a removal request. The reason is kept in the removal log, as typed (not lowercased)."""
+
+    reason = serializers.CharField(
+        max_length=255,
+        error_messages={
+            "required": "A reason is required.",
+            "blank": "A reason is required.",
+            "null": "A reason is required.",
+            "max_length": "The reason must be 255 characters or fewer.",
+        },
+    )
+
+
+# Response shapes for the removal and device lookup endpoints, used by the API docs only.
+class RemovalRecordsSerializer(serializers.Serializer):
+    clients = serializers.IntegerField()
+    batches = serializers.IntegerField()
+    devices = serializers.IntegerField()
+    model_versions = serializers.IntegerField()
+
+
+class RemovalPreviewResponseSerializer(serializers.Serializer):
+    records = RemovalRecordsSerializer()
+    blockers = serializers.ListField(child=serializers.CharField())
+    can_remove = serializers.BooleanField()
+
+
+class RemovalResultResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+    records = RemovalRecordsSerializer()
+
+
+class DeviceLookupResponseSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    serial_number = serializers.CharField()
+    batch_code = serializers.CharField()
+    client_name = serializers.CharField()
+    model = serializers.CharField()
+    version = serializers.CharField()
+    device_status = serializers.CharField()
+
 
 class SetCompanySerializer(serializers.Serializer):
     client = serializers.PrimaryKeyRelatedField(

@@ -18,6 +18,13 @@ from .views import (
     BatchCodeLookupView,
     BatchCodeCorrectionView,
 
+    # Removals (Correct Info)
+    DeviceLookupView,
+    ClientRemovalView,
+    BatchRemovalView,
+    DeviceRemovalView,
+    ModelVersionRemovalView,
+
     # Devices
     ScanDeviceView,
     
@@ -50,6 +57,13 @@ urlpatterns = [
     path("versions/<int:version_id>/correct/", DeviceModelVersionCorrectionView.as_view(), name="version-correction"),
     path("batch-codes/lookup/", BatchCodeLookupView.as_view(), name="batch-code-lookup"),
     path("batch-codes/<int:batch_id>/correct/", BatchCodeCorrectionView.as_view(), name="batch-code-correction"),
+
+    # Removals (Correct Info tab): GET previews, POST removes the record and everything below it ---
+    path("devices/lookup/", DeviceLookupView.as_view(), name="device-lookup"),  # serial number -> device id
+    path("clients/<int:client_id>/removal/", ClientRemovalView.as_view(), name="client-removal"),
+    path("batches/<int:batch_id>/removal/", BatchRemovalView.as_view(), name="batch-removal"),
+    path("devices/<int:device_id>/removal/", DeviceRemovalView.as_view(), name="device-removal"),
+    path("versions/<int:version_id>/removal/", ModelVersionRemovalView.as_view(), name="version-removal"),
 
     # Devices: scan and confirm ---
     path("devices/", ScanDeviceView.as_view(), name="devices"),  # same view as devices/scan/, kept for existing callers

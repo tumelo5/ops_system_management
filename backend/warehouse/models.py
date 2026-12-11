@@ -10,7 +10,10 @@ class Status(models.TextChoices):
     SUSPENDED = "Suspended", "Suspended"
 
 
-# Never deleted, only deactivated via their status, to preserve historical data.
+# Records with history are never deleted, only deactivated via their status.
+# A record created by mistake can be removed, but only while nothing references it: the
+# foreign keys below use PROTECT, so the database refuses otherwise. Every removal leaves
+# a line in RemovalLog.
 # Corrections are applied in place; correction_count / last_corrected_* record who and when.
 
 # CLIENT
@@ -66,11 +69,12 @@ class DeviceModelVersion(models.Model):
 # Warehouse: Batch, Device
 # BATCH
 # Ownership chain: Device -> Batch -> Client / DeviceModelVersion
+# PROTECT: a client or a product cannot be removed while a batch still uses it.
 class Batch(models.Model):
     batch_code = models.CharField(max_length=100, blank=False, unique=True)
-    client = models.ForeignKey(Client, on_delete=models.CASCADE, related_name='batches')
+    client = models.ForeignKey(Client, on_delete=models.PROTECT, related_name='batches')
     model_version = models.ForeignKey(
-        DeviceModelVersion, on_delete=models.CASCADE, related_name='batches', blank=False
+        DeviceModelVersion, on_delete=models.PROTECT, related_name='batches', blank=False
     )
 
     # Correction tracking
@@ -161,6 +165,36 @@ class CompanyProfile(models.Model):
 
     def delete(self, *args, **kwargs):
         raise RuntimeError("The company can't be unset. Change it in the database if you must.")
+
+
+# REMOVAL LOG
+# A removed row cannot hold who removed it or why, so every removal leaves one line here.
+# Written by RemovalService in the same transaction as the delete; never edited or deleted.
+# record_id is the id the row had (the row itself is gone), so it is a plain number, not a key.
+class RemovalLog(models.Model):
+
+    class RecordType(models.TextChoices):
+        CLIENT = "CLIENT", "Client"
+        BATCH = "BATCH", "Batch"
+        DEVICE = "DEVICE", "Device"
+        MODEL_VERSION = "MODEL_VERSION", "Model version"
+
+    record_type = models.CharField(max_length=20, choices=RecordType.choices)
+    record_id = models.PositiveBigIntegerField()
+    record_label = models.CharField(max_length=255)  # name, code or serial number at removal
+    details = models.CharField(max_length=500, blank=True, default="")  # e.g. the client and product of a batch
+    reason = models.CharField(max_length=255)
+    removed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+'
+    )
+    removed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-removed_at']
+        indexes = [models.Index(fields=['record_type', 'record_id'])]
+
+    def __str__(self):
+        return f"{self.record_type} {self.record_label} removed"
 
 
 # Legacy
