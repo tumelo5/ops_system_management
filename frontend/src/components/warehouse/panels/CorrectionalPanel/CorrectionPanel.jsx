@@ -10,11 +10,13 @@ import {
 
 import Notification, { useNotification } from '../../shared/Notifications/Notifications';
 import BatchCodeCorrectionForm from '../BatchCodeCorrectionForm/BatchCodeCorrectionForm';
+import RemovalPanel from '../RemovalPanel/RemovalPanel';
 import "./correction-panel.css";
 
 const TABS = {
   REFERENCE: 'reference',
   BATCH_CODE: 'batch-code',
+  REMOVE: 'remove',
 };
 
 export default function CorrectionPanel({ onBack }) {
@@ -74,6 +76,21 @@ export default function CorrectionPanel({ onBack }) {
           >
             Batch code
           </button>
+
+          <button
+            type="button"
+            className={`correction-panel__tab ${
+              activeTab === TABS.REMOVE
+                ? 'correction-panel__tab--active'
+                : ''
+            }`}
+            onClick={() => {
+              setActiveTab(TABS.REMOVE);
+              clearBanner();
+            }}
+          >
+            Remove entry
+          </button>
         </div>
 
         <Notification state={banner} />
@@ -87,6 +104,13 @@ export default function CorrectionPanel({ onBack }) {
 
         {activeTab === TABS.BATCH_CODE && (
           <BatchCodeCorrectionForm
+            notify={notify}
+            clearBanner={clearBanner}
+          />
+        )}
+
+        {activeTab === TABS.REMOVE && (
+          <RemovalPanel
             notify={notify}
             clearBanner={clearBanner}
           />

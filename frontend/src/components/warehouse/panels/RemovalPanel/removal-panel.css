@@ -1,0 +1,120 @@
+/* =========================================================
+   REMOVAL PANEL (Correct Info > Remove entry)
+   Only what is specific to removal lives here. The shared look
+   (sections, labels, underline inputs, impact box, details table)
+   comes from correction-panel.css, because this form renders
+   inside .correction-panel.
+   ========================================================= */
+
+/* Batch code / serial number input with its Find button */
+.removal-panel__find-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.removal-panel__find-row .bulk-workflow__field {
+  flex: 1;
+}
+
+.removal-panel__find-btn {
+  flex-shrink: 0;
+  padding: 0.6rem 1rem;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  color: #334155;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 240ms ease,
+    border-color 240ms ease;
+}
+
+.removal-panel__find-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.removal-panel__find-btn:disabled {
+  color: #64748b;
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+/* What will be removed, and what blocks it */
+.removal-panel__summary {
+  margin-top: 1rem;
+  padding: 1rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+}
+
+.removal-panel__summary--blocked {
+  background: #fef2f2;
+  border-color: #fecaca;
+  border-left: 4px solid #dc2626;
+}
+
+.removal-panel__summary-title {
+  margin: 0 0 0.5rem;
+  color: #1e293b;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.removal-panel__summary--blocked .removal-panel__summary-title {
+  color: #7f1d1d;
+}
+
+.removal-panel__summary-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  color: #334155;
+  font-size: 0.85rem;
+  line-height: 1.7;
+}
+
+/* Remove button */
+.removal-panel__btn--danger.bulk-workflow__btn {
+  padding: 0.7rem 1.25rem;
+  background: #dc2626;
+  border: 1px solid #dc2626;
+  border-radius: 7px;
+  color: #fff;
+  font-family: inherit;
+  font-size: 0.87rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 240ms ease;
+}
+
+.removal-panel__btn--danger.bulk-workflow__btn:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.removal-panel__btn--danger.bulk-workflow__btn:disabled {
+  background: #fca5a5;
+  border-color: #fca5a5;
+  color: #450a0a;
+  cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+  .removal-panel__find-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .removal-panel *,
+  .removal-panel *::before,
+  .removal-panel *::after {
+    transition: none !important;
+  }
+}
