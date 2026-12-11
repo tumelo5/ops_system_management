@@ -400,3 +400,64 @@
     animation: none !important;
   }
 }
+
+
+/* =========================================================
+   VISIBILITY OVERRIDES (readability / screenshot contrast)
+   ========================================================= */
+
+/* Helper text and descriptions */
+.correction-panel__subtitle            { color: #475569; }
+.correction-panel__section-description { color: #475569; font-size: 0.85rem; }
+.correction-panel__field-label         { color: #334155; font-size: 0.85rem; }
+.correction-panel__hint,
+.correction-panel__empty               { color: #475569; }
+
+/* Placeholders */
+.correction-panel .bulk-workflow__field input::placeholder {
+  color: #64748b;
+  opacity: 1;
+}
+
+/* Disabled fields: dimmer, but still readable */
+.correction-panel .bulk-workflow__field input:disabled,
+.correction-panel .bulk-workflow__field select:disabled {
+  color: #64748b;
+  border-bottom-color: #cbd5e1;
+}
+
+/* Current value: filled and read-only, clearly different from the editable field */
+.correction-panel .correction-panel__readonly input {
+  background: #f1f5f9 !important;
+  border-bottom: 1px solid #94a3b8 !important;
+  color: #334155 !important;
+  padding-left: 0.6rem;
+}
+
+/* Impact box: the important warning should stand out */
+.correction-panel__impact {
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-left: 4px solid var(--color-primary, #4f46e5);
+}
+.correction-panel__impact-icon  { color: var(--color-primary, #4f46e5); }
+.correction-panel__impact-title { color: #1e1b4b; font-size: 0.88rem; }
+.correction-panel__impact-text  { color: #334155; font-size: 0.85rem; }
+
+/* Batch details table and notice */
+.correction-panel__batch-table th     { color: #64748b; }
+.correction-panel__batch-notice,
+.correction-panel__batch-notice span:first-child { color: #475569; }
+
+/* Disabled Save button: readable instead of washed out */
+.correction-panel .bulk-workflow__btn--primary:disabled {
+  background: #a5b4fc;
+  color: #1e1b4b;
+  opacity: 1;
+}
+
+.correction-panel .bulk-workflow__card-title {
+  font-size: 1.1rem;
+  margin-bottom: 0.25rem;
+}
+
