@@ -912,7 +912,7 @@ class ActiveRentalView(APIView):
         responses={
             200: ActiveRentalSerializer,
             400: err("serial_number is missing."),
-            404: err("This device is not currently on rent."),
+            404: err("No device has that serial number, or the device is not currently on rent."),
             **AUTH_ERRORS,
         },
     )
@@ -924,7 +924,10 @@ class ActiveRentalView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        rental = DeviceRentalService.get_active_rental(serial_number)
+        try:
+            rental = DeviceRentalService.find_active_rental(serial_number)
+        except DeviceNotFound as e:
+            return Response({"error": str(e)}, status=status.HTTP_404_NOT_FOUND)
         if rental is None:
             return Response(
                 {"error": "This device is not currently on rent."},

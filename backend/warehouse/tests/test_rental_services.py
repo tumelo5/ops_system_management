@@ -230,7 +230,7 @@ class EndRentalTests(RentalWorldMixin, TestCase):
     def backdate_start(self, days):
         DeviceRental.objects.filter(pk=self.rental.pk).update(start_date=timezone.now() - timedelta(days=days))
 
-    #     active lookup    
+    # active lookup    
 
     def test_active_rental_is_found_by_serial_number_ignoring_surrounding_spaces(self):
         found = Service.get_active_rental(f" {self.device.serial_number} ")
@@ -241,6 +241,20 @@ class EndRentalTests(RentalWorldMixin, TestCase):
         end_one(self.rental.pk, timezone.localdate())
 
         self.assertIsNone(Service.get_active_rental(self.device.serial_number))
+
+        def test_find_active_rental_returns_the_active_rental(self):
+        found = Service.find_active_rental(f" {self.device.serial_number} ")
+
+        self.assertEqual(found, self.rental)
+
+    def test_find_active_rental_returns_none_for_a_device_that_is_not_on_rent(self):
+        end_one(self.rental.pk, timezone.localdate())s
+
+        self.assertIsNone(Service.find_active_rental(self.device.serial_number))
+
+    def test_find_active_rental_raises_for_an_unknown_serial_number(self):
+        with self.assertRaisesMessage(DeviceNotFound, "Device 'de0' was not found."):
+            Service.find_active_rental("de0")
 
     #end one    
 

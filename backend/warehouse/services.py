@@ -671,6 +671,18 @@ class DeviceRentalService:
             company = CompanyService.get_company_client()
         return device.batch.client_id == company.pk
 
+    # Find the active rental for a device, if any. Raises DeviceNotFound if the serial number is not a device.
+    @staticmethod
+    def find_active_rental(serial_number):
+        """
+        Scan on End Rental. Raises DeviceNotFound for a serial number that is not a device;
+        returns None for a device that exists but is not on rent.
+        """
+        sn = serial_number.strip()
+        if not Device.objects.filter(serial_number=sn).exists():
+            raise DeviceNotFound(f"Device '{sn}' was not found.")
+        return DeviceRentalService.get_active_rental(sn)
+
     # -------------------------------------------------------------------------
     # Assigning rentals
     # -------------------------------------------------------------------------

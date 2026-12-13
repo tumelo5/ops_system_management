@@ -206,6 +206,12 @@ class ActiveRentalApiTests(RentalWorldMixin, WarehouseAPITestCase):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(response.data["error"], "This device is not currently on rent.")
 
+    def test_unknown_serial_number_returns_404_saying_the_device_was_not_found(self):
+        response = self.lookup("de0")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["error"], "Device 'de0' was not found.")
+
     def test_ended_rental_is_not_returned(self):
         make_rental(self.device, self.customer, returned_at=timezone.localdate())
 
